@@ -1,0 +1,2 @@
+- `plos_pone.0000308.xml`: Piwowar, Day & Fridsma (2007), doi:10.1371/journal.pone.0000308, CC BY, from journals.plos.org.
+- Elsevier samples in the tests are synthetic: licensed content is never stored in this repository.

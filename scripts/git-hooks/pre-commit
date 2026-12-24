@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Blocks commits that would publish credentials or licensed content.
+set -euo pipefail
+fail=0
+while IFS= read -r -d '' f; do
+  b=$(basename "$f")
+  if [[ "$b" == .env || "$b" == .env.* ]] && [[ "$b" != .env.example ]]; then echo "BLOCKED: $f holds secrets"; fail=1; fi
+  if [[ "$f" == data/* || "$b" == *.pdf ]]; then echo "BLOCKED: $f may hold licensed content"; fail=1; fi
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+vars='(ELSEVIER_API_KEY|ELSEVIER_INST_TOKEN|SPRINGER_META_API_KEY|SPRINGER_OPENACCESS_API_KEY|IEEE_API_KEY|ALPHAXIV_API_KEY|CONTACT_EMAIL)'
+# File names only, so the hook never prints a secret.
+hits=$(git diff --cached --name-only -G"^[[:space:]]*(export[[:space:]]+)?$vars[[:space:]]*=[[:space:]]*[A-Za-z0-9]" || true)
+if [ -n "$hits" ]; then echo "BLOCKED: a credential variable is assigned a value in:"; echo "$hits"; fail=1; fi
+[ "$fail" -eq 0 ] || { echo "Commit stopped. Unstage with: git restore --staged <file>"; exit 1; }

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "publisher-research": {
+      "command": "/ABSOLUTE/PATH/TO/publisher-research-mcp/.venv/bin/publisher-research-mcp",
+      "args": []
+    }
+  }
+}

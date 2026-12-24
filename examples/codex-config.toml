@@ -1,0 +1,6 @@
+# Add to ~/.codex/config.toml
+[mcp_servers.publisher-research]
+command = "/ABSOLUTE/PATH/TO/publisher-research-mcp/.venv/bin/publisher-research-mcp"
+args = []
+startup_timeout_sec = 20
+tool_timeout_sec = 180
