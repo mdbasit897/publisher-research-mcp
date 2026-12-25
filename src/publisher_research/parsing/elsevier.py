@@ -68,7 +68,7 @@ def parse_elsevier(data: bytes, *, paper_key: str, source_url: str) -> tuple[Doc
     is_oa = field("openaccess") in ("1", "true") or field("openaccessArticle") == "true"
     lic = field("openaccessUserLicense")
     if full:
-        access = Access(status="open_access" if is_oa else "subscribed", full_text=True, license=lic, via="sciencedirect",
+        access = Access(status="open_access" if is_oa else "subscribed", full_text=True, version="published", license=lic, via="sciencedirect",
                         evidence="article body returned; publisher open-access flag is " + ("set" if is_oa else "not set"))
     else:
         access = Access(status="open_access" if is_oa else "restricted", full_text=False, license=lic,

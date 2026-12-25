@@ -94,7 +94,7 @@ async def test_elsevier_entitlement_and_partial_pdf(s):
     try:  # some agreements include PDFs, others only XML; a one-page PDF must never be saved
         assert (await s.download(SUBSCRIPTION))["bytes"] > 300_000
     except AccessRestricted as exc:
-        assert "first page" in exc.action
+        assert any("first page" in a["message"] for a in exc.attempts)
 
 
 async def test_scopus(s):

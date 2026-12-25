@@ -47,6 +47,11 @@ class AccessRestricted(PublisherError):
     code = "access_restricted"
 
 
+class PublishedVersionUnavailable(AccessRestricted):
+    """Only a preprint of a published article could be retrieved, and the caller did not ask for one."""
+    code = "published_version_unavailable"
+
+
 class RateLimited(PublisherError):
     code = "rate_limited"
 

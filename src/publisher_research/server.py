@@ -32,6 +32,8 @@ Ids = Annotated[list[str], Field(min_length=1, max_length=25, description=(
     "DOI, 'pmid:123', PMCID, PII, EID, 'scopus_id:123', arXiv id, 'ieee:123', article URL, or exact title"))]
 Id = Annotated[str, Field(min_length=3, max_length=500, description=(
     "DOI, 'pmid:123', PMCID, PII, EID, 'scopus_id:123', arXiv id, 'ieee:123', article URL, or exact title"))]
+AllowPreprint = Annotated[bool, Field(description=(
+    "Accept a preprint when the published version cannot be retrieved. Leave false unless the user agrees"))]
 Page = Annotated[int, Field(ge=1, le=200)]
 ProviderName = Literal["sciencedirect", "scopus", "springer", "ieee", "alphaxiv", "plos", "frontiers", "mdpi", "jmir", "acm",
                        "europepmc", "crossref"]
@@ -102,10 +104,10 @@ async def check_access(identifiers: Ids) -> Any:
 
 
 @tool(READ)
-async def get_full_text(identifier: Id, refresh: bool = False) -> Any:
-    """Retrieve and store an article's full text (publisher API, then PMC, then open copies) and return its OUTLINE: section
-    ids, sizes, table/figure/reference counts, provenance. Then use read_sections or find_in_paper for the text."""
-    return await service().outline(identifier, refresh)
+async def get_full_text(identifier: Id, refresh: bool = False, allow_preprint: AllowPreprint = False) -> Any:
+    """Retrieve and store an article's full text and return its OUTLINE. The published version is always preferred, also when
+    you pass an arXiv id; 'version' says what was delivered (published, accepted, preprint). The outline has section ids, sizes, table/figure/reference counts, provenance. Then use read_sections or find_in_paper for the text."""
+    return await service().outline(identifier, refresh, allow_preprint)
 
 
 @tool(READ)
@@ -150,10 +152,10 @@ async def get_citations(identifier: Id, source: Literal["scopus", "europepmc"] |
 
 
 @tool(SAVES)
-async def download_paper(identifier: Id) -> Any:
-    """Save the article's PDF to the server's local data folder, if you are entitled to it or an open copy exists. Returns the
-    path, source and licence. For reading, prefer get_full_text."""
-    return await service().download(identifier)
+async def download_paper(identifier: Id, allow_preprint: AllowPreprint = False) -> Any:
+    """Save the article's PDF to the server's local data folder, if you are entitled to it or an open copy exists. Prefers the
+    published version, also for an arXiv id. Returns the path, version, source and licence. For reading, prefer get_full_text."""
+    return await service().download(identifier, allow_preprint)
 
 
 @tool(SAVES)

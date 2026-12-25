@@ -12,10 +12,11 @@ from typing import Any
 from . import __version__, export
 from .cache import Cache, make_key
 from .config import CREDENTIALS, Settings, load_settings
-from .errors import (AccessRestricted, AuthFailed, BadResponse, InvalidIdentifier, MissingCredentials, NotFound, PublisherError,
+from .errors import (AccessRestricted, AuthFailed, BadResponse, InvalidIdentifier, MissingCredentials, NotFound,
+                     PublishedVersionUnavailable, PublisherError,
                      Unavailable)
 from .http import FRESH, HttpPool
-from .identifiers import Identifier, parse_identifier, title_similarity
+from .identifiers import Identifier, norm_title, parse_identifier, title_similarity
 from .logs import get_logger, setup_logging
 from .merge import fuse, merge, same_work
 from .models import Access, Document, Paper, Reference, SearchPage, SearchQuery
@@ -38,7 +39,7 @@ def _drop_empty(d: dict) -> dict:
 
 def access_dict(a: Access) -> dict:
     return _drop_empty({"status": a.status, "full_text": a.full_text, "license": a.license, "via": a.via,
-                        "evidence": a.evidence})
+                        "version": a.version, "evidence": a.evidence})
 
 
 def brief(p: Paper, abstract_chars: int = 300) -> dict:
@@ -75,12 +76,13 @@ class Service:
             raise BadResponse(f"unknown provider {name!r}", action=f"Choose from: {', '.join(self.providers)}.")
         return self.providers[name]
 
-    async def _bounded(self, provider: Provider, coro) -> Any:
+    async def _bounded(self, provider: Provider, coro, seconds: float | None = None) -> Any:
         """One slow provider must not hold up the others."""
+        seconds = seconds or self.settings.provider_deadline
         try:
-            return await asyncio.wait_for(coro, self.settings.provider_deadline)
+            return await asyncio.wait_for(coro, seconds)
         except (TimeoutError, asyncio.TimeoutError) as exc:
-            raise Unavailable(f"{provider.name} did not answer within {self.settings.provider_deadline:.0f} s",
+            raise Unavailable(f"{provider.name} did not answer within {seconds:.0f} s",
                               provider=provider.name, action="Retry later or use other providers.") from exc
 
     # ------------------------------------------------------------- search
@@ -255,7 +257,7 @@ class Service:
     # ---------------------------------------------------------- full text
     def _routes(self, paper: Paper) -> list[Provider]:
         owner = self._owner(paper)
-        routes: list[Provider] = [self.shared.arxiv] if paper.ids.get("arxiv") and not paper.ids.get("doi") else []
+        routes: list[Provider] = []
         if owner and owner.caps.full_text and type(owner).full_text is not Provider.full_text:
             routes.append(owner)
         if paper.ids.get("doi") or paper.ids.get("pmid") or paper.ids.get("pmcid"):
@@ -264,34 +266,125 @@ class Service:
             routes.append(self.shared.unpaywall)
         return routes
 
-    async def _retrieve(self, paper: Paper, attempts: list[dict]) -> Document | None:
-        for p in self._routes(paper):
+    async def _published_of(self, paper: Paper) -> tuple[Paper | None, bool]:
+        """The peer-reviewed article that a preprint became: (article, was the check complete?).
+
+        Authors often do not add the journal DOI to arXiv, so titles are searched as well."""
+        if doi := paper.extra.get("published_doi"):
             try:
-                doc = await self._bounded(p, p.full_text(paper))
-                if not doc.sections:
+                return (await self.resolve(f"doi:{doi}", full=False))[0], True
+            except PublisherError:
+                return Paper(title=paper.title, authors=paper.authors, ids={"doi": doi}), True
+        q = SearchQuery(title=paper.title, limit=5)
+        sources = (self.shared.crossref, self.shared.europepmc)
+        pages = await asyncio.gather(*(self._bounded(p, p.search(q)) for p in sources), return_exceptions=True)
+        complete = isinstance(pages[0], SearchPage)  # Europe PMC alone covers only the life sciences
+        first = norm_title(paper.authors[0].surname) if paper.authors else ""
+        hits = [c for pg in pages if isinstance(pg, SearchPage) for c in pg.papers
+                if c.ids.get("doi") and not c.is_preprint and c.authors and norm_title(c.authors[0].surname) == first
+                and title_similarity(c.title, paper.title) >= 0.95 and (c.year or 9999) >= (paper.year or 0) - 1]
+        return max(hits, key=lambda c: c.citation_count or 0, default=None), complete
+
+    async def _target_paper(self, paper: Paper) -> tuple[Paper, list[str]]:
+        """Swap a preprint for its published article when there is one."""
+        if not paper.is_preprint:
+            return paper, []
+        final, complete = await self._published_of(paper)
+        if final is None:
+            return paper, ["Preprint copy. " + ("No published version was found by DOI. It may still have been peer reviewed at a "
+                           "conference that does not issue DOIs, such as ICLR or NeurIPS." if complete else
+                           "Whether a published version exists could not be checked, because Crossref did not answer.")]
+        final = final.model_copy(deep=True)
+        if paper.ids.get("arxiv"):
+            final.ids["arxiv"] = paper.ids["arxiv"]
+        return final, [f"You asked for a preprint ({paper.key}); this is its published version."]
+
+    async def _best_copy(self, paper: Paper, method: str, allow_preprint: bool, attempts: list[dict]) -> tuple[Provider, Any] | None:
+        """Published version first, then a peer-reviewed manuscript, then (only if allowed) a preprint.
+
+        ``method`` is "full_text" or "pdf"."""
+        limit = self.settings.download_deadline
+
+        async def fetch(p: Provider, **kw) -> tuple[Any, str | None] | None:
+            try:
+                got = await self._bounded(p, getattr(p, method)(paper, **kw), limit)
+                if method == "pdf":
+                    if not got[0][:1024].lstrip().startswith(b"%PDF"):
+                        raise BadResponse(f"{p.name} did not return a PDF", provider=p.name)
+                    return got, got[2].version
+                if not got.sections:
                     raise AccessRestricted("this source has no body text", provider=p.name)
-                return doc
+                return got, got.access.version
             except PublisherError as exc:
                 attempts.append({"provider": p.name, **exc.as_dict()})
+                return None
+
+        manuscript = None
+        for p in self._routes(paper):
+            if not hasattr(p, method):
+                continue
+            if res := await fetch(p):
+                if res[1] != "accepted":
+                    return p, res[0]
+                manuscript = manuscript or (p, res[0])
+        if manuscript or not (allow_preprint or paper.is_preprint):
+            return manuscript
+        if paper.ids.get("arxiv") and (res := await fetch(self.shared.arxiv)):
+            return self.shared.arxiv, res[0]
+        if paper.ids.get("doi") and (res := await fetch(self.shared.unpaywall, preprint=True)):
+            return self.shared.unpaywall, res[0]
         return None
 
-    async def document(self, raw: str, refresh: bool = False) -> tuple[Document, list[dict]]:
+    async def _nothing(self, paper: Paper, what: str, attempts: list[dict]) -> PublisherError:
+        """Explain a failure, naming a preprint if one exists instead of silently using it."""
+        preprint = f"https://arxiv.org/abs/{paper.ids['arxiv']}" if paper.ids.get("arxiv") else None
+        if not preprint and not paper.is_preprint and paper.ids.get("doi"):
+            try:
+                preprint = await self._bounded(self.shared.unpaywall, self.shared.unpaywall.preprint_url(paper))
+            except PublisherError:
+                pass
+        retry = " A source could not be reached, so trying again later may work." if any(
+            a["error"] in ("provider_unavailable", "rate_limited") or re.search(r"timed out|HTTP 5\d\d|network error", a["message"])
+            for a in attempts) else ""
+        if what == "PDF" and any("first page" in a["message"] for a in attempts):
+            retry = " Its complete published text is available through get_full_text." + retry
+        if preprint and not paper.is_preprint:
+            err: PublisherError = PublishedVersionUnavailable(
+                f"the published {what} of {paper.key} could not be retrieved; only a preprint is available ({preprint})",
+                action=f"Read the published version at https://doi.org/{paper.ids.get('doi')}.{retry} To accept the preprint "
+                       "instead, call again with allow_preprint=true, and tell the user it is not the published version.")
+        else:
+            err = AccessRestricted(f"no {what} available for {paper.key}", action="Metadata and abstract are still available "
+                                   f"(get_papers). See 'attempts' for what each source answered.{retry}")
+        err.attempts = attempts  # type: ignore[attr-defined]
+        return err
+
+    async def document(self, raw: str, refresh: bool = False, allow_preprint: bool | None = None) -> tuple[Document, list[dict]]:
+        """``allow_preprint=None`` (reading tools) accepts whatever copy the user already chose to store."""
         ident = parse_identifier(raw)
         lock = self._doc_locks.setdefault(str(ident), asyncio.Lock())
         async with lock:
             alias = make_key("doc-alias", str(ident))
             if not refresh and (hit := self.cache.get(alias)):
-                if doc := self.cache.get(hit[1].decode()):
-                    return Document.model_validate_json(doc[1]), []
+                if row := self.cache.get(hit[1].decode()):
+                    doc = Document.model_validate_json(row[1])
+                    # Stored preprints of published papers, and copies stored before versions were recorded.
+                    doubtful = doc.published_doi or (doc.access.version is None and doc.provider in ("arxiv", "unpaywall"))
+                    if allow_preprint or not doubtful or (allow_preprint is None and doc.access.version):
+                        return doc, []
             attempts: list[dict] = []
             stub = Paper(title="", ids={"doi": ident.value}) if ident.kind == "doi" else None
             lookup = asyncio.create_task(self.resolve(raw, full=False))
             try:
                 if stub is None or self._owner(stub) is None:
                     stub = (await lookup)[0]  # metadata is needed to choose the routes
-                doc = await self._retrieve(stub, attempts)
+                stub, notes = await self._target_paper(stub)
+                found = await self._best_copy(stub, "full_text", bool(allow_preprint), attempts)
+                doc: Document | None = found[1] if found else None
                 paper, checked = stub, False
-                if doc is None or lookup.done():
+                if notes:
+                    problems, checked = [], True  # stub already carries the metadata of the chosen version
+                elif doc is None or lookup.done():
                     (paper, problems), checked = await lookup, True
                 else:
                     try:
@@ -303,25 +396,33 @@ class Service:
             if doc is not None:
                 doc.ids = {**paper.ids, **doc.ids}
                 doc.title = doc.title or paper.title
-                doc.notes = [f"NOTICE: {n}" for n in paper.notices] + doc.notes
+                if doc.access.version == "preprint" and not paper.is_preprint:
+                    doc.published_doi = paper.ids.get("doi")
+                doc.notes = [f"NOTICE: {n}" for n in paper.notices] + notes + self._version_notes(doc.access, paper) + doc.notes
                 if not checked or any(UNCHECKED in x["message"] for x in problems):
                     doc.notes.insert(0, f"Crossref was slow or unavailable, so {UNCHECKED}. Use get_papers later to check.")
                 key, ttl = make_key("document", paper.key), self.settings.fulltext_cache_days * 86400
                 self.cache.put(key, doc.provider, "document", {}, doc.model_dump_json().encode(), ttl)
                 self.cache.put(alias, doc.provider, "alias", {}, key.encode(), ttl)
                 return doc, attempts
-            err = AccessRestricted(f"no full text available for {paper.key}", action="Metadata and abstract are still available "
-                                   "(get_papers). See 'attempts' for what each source answered.")
-            err.attempts = attempts  # type: ignore[attr-defined]
-            raise err
+            raise await self._nothing(paper, "full text", attempts)
+
+    @staticmethod
+    def _version_notes(access: Access, paper: Paper) -> list[str]:
+        if access.version == "preprint" and not paper.is_preprint:
+            return [f"PREPRINT used instead of the published article https://doi.org/{paper.ids.get('doi')}. Text, numbers and "
+                    "conclusions can differ."]
+        if access.version == "accepted":
+            return ["Accepted manuscript: peer reviewed, but without the publisher's final editing and page numbers."]
+        return []
 
     @staticmethod
     def provenance(doc: Document) -> dict:
         return _drop_empty({"id": doc.paper_key, "source": doc.provider, "source_url": doc.source_url, "format": doc.format,
                             "access": access_dict(doc.access), "retrieved_at": _when(doc.retrieved_at), "notes": doc.notes})
 
-    async def outline(self, raw: str, refresh: bool) -> dict:
-        doc, attempts = await self.document(raw, refresh)
+    async def outline(self, raw: str, refresh: bool, allow_preprint: bool = False) -> dict:
+        doc, attempts = await self.document(raw, refresh, allow_preprint)
         n = {k: sum(m.kind == k for m in doc.media) for k in ("table", "figure", "supplementary")}
         return _drop_empty({
             "title": doc.title, "provenance": self.provenance(doc), "chars": doc.chars,
@@ -370,7 +471,8 @@ class Service:
         if end < len(text):  # stop at a paragraph or sentence rather than mid-word
             cut = max(text.rfind("\n", offset, end), text.rfind(". ", offset, end) + 1)
             end = cut if cut > offset + max_chars // 2 else end
-        return _drop_empty({"id": doc.paper_key, "source": doc.provider, "access": doc.access.status, "text": text[offset:end],
+        return _drop_empty({"id": doc.paper_key, "source": doc.provider, "access": doc.access.status, "version": doc.access.version,
+                            "text": text[offset:end],
                             "next_offset": end if end < len(text) else None, "total_chars": len(text), "notes": notes,
                             "not_found": missing, "available_sections": [f"{s.id} {s.title}" for s in doc.sections] if missing else None})
 
@@ -389,7 +491,8 @@ class Service:
                 a, b = max(0, m.start() - context), min(len(text), m.end() + context)
                 last = b
                 hits.append(_drop_empty({"section": sid, "title": title, "page": page, "text": text[a:b].strip()}))
-        return {"id": doc.paper_key, "source": doc.provider, "matches": total, "passages": hits}
+        return _drop_empty({"id": doc.paper_key, "source": doc.provider, "version": doc.access.version}) | {
+            "matches": total, "passages": hits}
 
     async def media(self, raw: str, kind: str | None, ids: list[str]) -> dict:
         doc, _ = await self.document(raw)
@@ -507,27 +610,24 @@ class Service:
         out.mkdir(parents=True, exist_ok=True, mode=0o700)
         return out / f"{re.sub(r'[^A-Za-z0-9._-]+', '_', stem).strip('._')[:120]}.{ext}"
 
-    async def download(self, raw: str) -> dict:
-        paper, _ = await self.resolve(raw, full=False)
-        attempts = []
-        routes = [p for p in self._routes(paper) if hasattr(p, "pdf")]
-        for p in routes:
-            try:
-                data, url, access = await self._bounded(p, p.pdf(paper))  # type: ignore[attr-defined]
-                if not data[:1024].lstrip().startswith(b"%PDF"):
-                    raise BadResponse(f"{p.name} did not return a PDF")
-            except PublisherError as exc:
-                attempts.append(f"{p.name}: {exc.message}")
-                continue
-            path = self._target("pdfs", paper.key.split(":", 1)[1], "pdf")
-            path.write_bytes(data)
-            path.chmod(0o600)
-            out = {"id": paper.key, "path": str(path), "bytes": len(data), "source": p.name, "source_url": url,
-                   "access": access_dict(access), "retrieved_at": _when(time.time())}
-            if access.status == "subscribed":
-                out["terms"] = "Licensed to your institution for non-commercial research. Do not redistribute this file."
-            return out
-        raise AccessRestricted(f"no PDF available for {paper.key}", action="; ".join(attempts) or "No source offers a PDF.")
+    async def download(self, raw: str, allow_preprint: bool = False) -> dict:
+        asked, _ = await self.resolve(raw, full=False)
+        paper, notes = await self._target_paper(asked)
+        attempts: list[dict] = []
+        found = await self._best_copy(paper, "pdf", allow_preprint, attempts)
+        if found is None:
+            raise await self._nothing(paper, "PDF", attempts)
+        provider, (data, url, access) = found
+        suffix = "" if access.version == "published" else f"-{access.version or 'unknown-version'}"
+        path = self._target("pdfs", paper.key.split(":", 1)[1] + suffix, "pdf")
+        path.write_bytes(data)
+        path.chmod(0o600)
+        out = {"id": paper.key, "version": access.version, "notes": notes + self._version_notes(access, paper), "path": str(path),
+               "bytes": len(data), "source": provider.name, "source_url": url, "access": access_dict(access),
+               "retrieved_at": _when(time.time()), "earlier_attempts": [f"{a['provider']}: {a['message']}" for a in attempts]}
+        if access.status == "subscribed":
+            out["terms"] = "Licensed to your institution for non-commercial research. Do not redistribute this file."
+        return _drop_empty(out)
 
     async def export(self, ids: list[str], fmt: str, save: bool) -> dict:
         async def one(raw: str):

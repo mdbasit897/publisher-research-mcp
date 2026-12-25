@@ -27,8 +27,8 @@ reference. Review articles often have no section recognisable as "results"; use 
 
 ## Verified only offline
 
-66 tests cover paging, retries, quota handling, network failure, the circuit breaker, stale cache, batch isolation,
-deduplication, export, hostile XML, and that each key reaches only its own provider. The Scopus, Springer Nature and IEEE adapters are tested with synthetic responses that follow the documentation. Real responses may differ, for
+72 tests cover paging, retries, quota handling, network failure, the circuit breaker, stale cache, batch isolation,
+deduplication, version selection, export, hostile XML, and that each key reaches only its own provider. The Scopus, Springer Nature and IEEE adapters are tested with synthetic responses that follow the documentation. Real responses may differ, for
 example in the field names of the Scopus REF view.
 
 ## Limitations

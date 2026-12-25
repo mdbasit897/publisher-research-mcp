@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import time
 
-from ..errors import AccessRestricted, MissingCredentials, NotFound
+from ..errors import AccessRestricted, MissingCredentials, NotFound, PublisherError
 from ..identifiers import Identifier, clean_doi
 from ..models import Access, Author, Capabilities, Document, Paper, SearchPage, SearchQuery
 from ..parsing.common import parse_xml, squash, strip_ns
@@ -76,7 +77,16 @@ class Crossref(Provider):
             url=f"https://doi.org/{doi}", sources={self.name: time.time()},
             access=Access(status="open_access", license=lic, via=self.name,
                           evidence="open licence deposited with Crossref") if lic else Access(),
-            extra={"crossref_member": m.get("member"), "references": m.get("reference") or []})
+            extra={"crossref_member": m.get("member"), "references": m.get("reference") or [],
+                   **({"published_doi": final} if (final := self._published(m)) else {})})
+
+    @staticmethod
+    def _published(m: dict) -> str | None:
+        """DOI of the article that a preprint record says it became."""
+        for r in (m.get("relation") or {}).get("is-preprint-of") or []:
+            if r.get("id-type") == "doi" and r.get("id"):
+                return r["id"].lower()
+        return None
 
     async def lookup(self, ident: Identifier) -> Paper:
         if ident.kind == "pii":
@@ -262,6 +272,7 @@ class PMC(Provider):
         lic = st.get("license_code")
         is_open = bool(st.get("is_pmc_openaccess")) or bool(OPEN_LICENSE.search(lic or ""))
         return Access(status="open_access" if is_open else "free_to_read", full_text=True, license=lic, via="pmc",
+                      version="accepted" if st.get("is_manuscript") else "published",
                       evidence="in the PMC " + ("open-access subset" if is_open else "author-manuscript dataset"))
 
     async def check_access(self, paper: Paper) -> Access | None:
@@ -332,10 +343,20 @@ class Unpaywall(Provider):
         return Access(status="open_access" if loc.get("license") else "free_to_read", license=loc.get("license"), via=self.name,
                       evidence=f"{rec.get('oa_status')} OA; best copy: {loc.get('host_type')} {loc.get('version')}")
 
-    async def pdf(self, paper: Paper) -> tuple[bytes, str, Access]:
+    VERSIONS = {"publishedVersion": "published", "acceptedVersion": "accepted"}
+
+    async def preprint_url(self, paper: Paper) -> str | None:
+        """A copy from before peer review (or of unstated version), if one is listed."""
+        rec = await self.record(paper) or {}
+        return next((loc["url_for_pdf"] for loc in rec.get("oa_locations") or []
+                     if loc.get("url_for_pdf") and loc.get("version") not in self.VERSIONS), None)
+
+    async def pdf(self, paper: Paper, preprint: bool = False) -> tuple[bytes, str, Access]:
+        """Peer-reviewed copies only, published before accepted; with ``preprint`` only the other copies."""
         rec = await self.record(paper)
-        locs = [loc for loc in (rec or {}).get("oa_locations") or [] if loc.get("url_for_pdf")]
-        locs.sort(key=lambda loc: {"publishedVersion": 0, "acceptedVersion": 1}.get(loc.get("version"), 2))
+        locs = [loc for loc in (rec or {}).get("oa_locations") or []
+                if loc.get("url_for_pdf") and (loc.get("version") not in self.VERSIONS) == preprint]
+        locs.sort(key=lambda loc: loc.get("version") != "publishedVersion")
         tried = []
         for loc in locs[:4]:
             url = re.sub(r"^http://", "https://", loc["url_for_pdf"])
@@ -344,25 +365,27 @@ class Unpaywall(Provider):
                 tried.append(f"{host}: blocks automated access")
                 continue
             try:
-                r = await self.http.request("GET", url, headers={"Accept": "application/pdf"}, untrusted_url=True, ttl=0,
-                                            retries=0)
-            except Exception as exc:
-                tried.append(f"{host}: {exc}")
+                # One slow repository must not use up the time for the others.
+                r = await asyncio.wait_for(self.http.request("GET", url, headers={"Accept": "application/pdf"}, ttl=0,
+                                                             untrusted_url=True, retries=0),
+                                           max(30.0, self.settings.download_deadline / 3))
+            except (TimeoutError, asyncio.TimeoutError):
+                tried.append(f"{host}: timed out")
+                continue
+            except PublisherError as exc:
+                tried.append(f"{host}: {exc.message[:120]}")
                 continue
             if r.content[:1024].lstrip().startswith(b"%PDF"):
                 return r.content, url, Access(
                     status="open_access" if loc.get("license") else "free_to_read", full_text=True, via=self.name,
-                    license=loc.get("license"), evidence=f"{loc.get('version')} from {loc.get('host_type')} ({host})")
+                    license=loc.get("license"), version=self.VERSIONS.get(loc.get("version"), "preprint"), evidence=f"{loc.get('version')} from {loc.get('host_type')} ({host})")
             tried.append(f"{host}: did not return a PDF")
-        raise AccessRestricted("no retrievable open copy: " + ("; ".join(tried) or "none listed by Unpaywall"),
+        raise AccessRestricted(f"no retrievable {'preprint' if preprint else 'peer-reviewed open copy'}: " + ("; ".join(tried) or "none listed by Unpaywall"),
                                provider=self.name)
 
-    async def full_text(self, paper: Paper) -> Document:
-        data, url, access = await self.pdf(paper)
-        doc = parse_pdf(data, paper_key=paper.key, provider=self.name, source_url=url, access=access, title=paper.title)
-        if "publishedVersion" not in (access.evidence or ""):
-            doc.notes.append("Repository copy: it can differ from the published version.")
-        return doc
+    async def full_text(self, paper: Paper, preprint: bool = False) -> Document:
+        data, url, access = await self.pdf(paper, preprint)
+        return parse_pdf(data, paper_key=paper.key, provider=self.name, source_url=url, access=access, title=paper.title)
 
 
 class ArXiv(Provider):
@@ -393,10 +416,10 @@ class ArXiv(Provider):
             raise NotFound("no arXiv id", provider=self.name)
         url = f"https://arxiv.org/pdf/{paper.ids['arxiv']}"
         r = await self.http.request("GET", url, ttl=0)
-        return r.content, url, Access(status="free_to_read", full_text=True, via=self.name, evidence="arXiv preprint")
+        return r.content, url, Access(status="free_to_read", full_text=True, via=self.name, evidence="arXiv preprint",
+                                      version="preprint")
 
     async def full_text(self, paper: Paper) -> Document:
         data, url, access = await self.pdf(paper)
         doc = parse_pdf(data, paper_key=paper.key, provider=self.name, source_url=url, access=access, title=paper.title)
-        doc.notes.append("Preprint: not necessarily peer reviewed.")
         return doc

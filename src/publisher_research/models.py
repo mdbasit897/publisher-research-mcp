@@ -17,6 +17,10 @@ AccessStatus = Literal[
 ]
 
 
+#: published = version of record; accepted = peer-reviewed author manuscript; preprint = before peer review
+Version = Literal["published", "accepted", "preprint"]
+
+
 class Access(BaseModel):
     """Access to ONE article, with the evidence for the classification."""
     status: AccessStatus = "unknown"
@@ -24,6 +28,7 @@ class Access(BaseModel):
     license: str | None = None
     via: str | None = None  # route that supplied the evidence
     evidence: str | None = None
+    version: Version | None = None  # of the copy that was delivered
     checked_at: float = Field(default_factory=time.time)
 
 
@@ -68,6 +73,10 @@ class Paper(BaseModel):
         # Publishers often mark a retraction only in the title.
         if re.match(r"\W*(retracted|withdrawn|retraction|expression of concern)\b", self.title, re.I) and not self.notices:
             self.notices = [f"title is marked: {self.title[:60]}"]
+
+    @property
+    def is_preprint(self) -> bool:
+        return (self.doc_type or "") in ("preprint", "posted-content") or not (set(self.ids) - {"arxiv"}) and "arxiv" in self.ids
 
     @property
     def key(self) -> str:
@@ -147,6 +156,7 @@ class Document(BaseModel):
     references: list[Reference] = []
     media: list[Media] = []
     notes: list[str] = []
+    published_doi: str | None = None  # set when this is a preprint standing in for a published article
 
     @property
     def chars(self) -> int:

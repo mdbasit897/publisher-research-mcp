@@ -19,6 +19,8 @@ MCP client ── server.py (13 tools, input validation, JSON output)
 - **Structured XML before PDF.** XML keeps sections, tables, equations and references. PDF is the last resort, and results from
   it carry a warning.
 - **Access is a finding with evidence**, decided per article and never inferred from the publisher's name.
+- **A preprint is not the paper.** Authors often leave preprints outdated after publication, so substituting one needs the caller's
+  consent on each request. A stored preprint is not reused for a later request without that consent.
 - **Doubtful duplicates stay separate.** Any conflicting identifier blocks a merge; title matches also need a matching first author.
 - **Failures are data.** Every provider in a search reports its own error, and an outage is never reported as "not found".
 - **Shared pacing.** Rate limits are kept in a small file per provider, so several server processes on one machine respect them together.

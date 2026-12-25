@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from publisher_research import export
-from publisher_research.errors import AccessRestricted, NotFound
+from publisher_research.errors import AccessRestricted, NotFound, PublishedVersionUnavailable
 from publisher_research.merge import fuse, same_work
 from publisher_research.models import Author, Paper, SearchQuery
 
@@ -248,7 +248,103 @@ async def test_one_page_pdf_is_not_saved_as_the_article(make_service):
     s = make_service(handler)
     with pytest.raises(AccessRestricted) as e:
         await s.download(DOI)
-    assert "first page" in e.value.action and not (s.settings.data_dir / "pdfs").exists()
+    assert any("first page" in a["message"] for a in e.value.attempts) and "get_full_text" in e.value.action and not (s.settings.data_dir / "pdfs").exists()
+
+
+PUB, ARX = "10.9999/journal.1", "2001.00001"
+ATOM = """<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>A method for glucose prediction from sensors</title>
+<published>2020-01-01T00:00:00Z</published><summary>s</summary><author><name>Ada Lovelace</name></author></entry></feed>"""
+
+
+def _pdf(text):
+    """Smallest valid one-page PDF with some text."""
+    stream = f"BT /F1 12 Tf 10 100 Td ({text}) Tj ET".encode()
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+            b"<</Length %d>>stream\n%s\nendstream" % (len(stream), stream), b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, pos = b"%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        pos.append(len(out))
+        out += b"%d 0 obj%s\nendobj\n" % (i, o)
+    xref = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % p for p in pos)
+    return out + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % xref
+
+
+def versions_handler(published_up=True, in_crossref=True, manuscript=False):
+    """An article with a published PDF at a repository, a preprint on arXiv, and optionally an accepted manuscript."""
+    title = "A method for glucose prediction from sensors"
+    record = samples.crossref(PUB, title, "999")["message"]
+
+    def handler(req):
+        host, path = req.url.host, req.url.path
+        if host == "api.crossref.org":
+            if path.endswith(PUB):
+                return httpx.Response(200, json={"message": record})
+            return httpx.Response(200, json={"message": {"items": [record] if in_crossref else []}})
+        if host == "export.arxiv.org":
+            return httpx.Response(200, text=ATOM)
+        if host == "arxiv.org":
+            return httpx.Response(200, content=_pdf("PREPRINT TEXT"))
+        if host == "api.unpaywall.org":
+            locs = [{"url_for_pdf": f"https://arxiv.org/pdf/{ARX}", "version": "submittedVersion", "host_type": "repository"}]
+            if manuscript:
+                locs.append({"url_for_pdf": "https://repo.example.org/am.pdf", "version": "acceptedVersion", "host_type": "repository"})
+            locs.append({"url_for_pdf": "https://repo.example.org/vor.pdf", "version": "publishedVersion", "host_type": "repository"})
+            return httpx.Response(200, json={"is_oa": True, "oa_locations": locs})
+        if path == "/am.pdf":
+            return httpx.Response(200, content=_pdf("MANUSCRIPT TEXT"))
+        if path == "/vor.pdf":
+            return httpx.Response(200, content=_pdf("PUBLISHED TEXT")) if published_up else httpx.Response(403)
+        if host == "pmc.ncbi.nlm.nih.gov":
+            return httpx.Response(200, json={"records": []})
+        return httpx.Response(200, json={"hitCount": 0, "resultList": {"result": []}})
+    return handler
+
+
+@pytest.fixture
+def no_dns(monkeypatch):
+    async def ok(url):
+        return None
+    monkeypatch.setattr("publisher_research.http.assert_public", ok)
+
+
+@pytest.mark.parametrize("asked", [PUB, ARX])
+async def test_published_version_wins_even_when_the_preprint_is_asked_for(make_service, no_dns, asked):
+    s = make_service(versions_handler())
+    r = await s.download(asked)
+    assert (r["id"], r["version"]) == (f"doi:{PUB}", "published") and r["source_url"].endswith("vor.pdf")
+    o = await s.outline(asked, False)
+    assert o["provenance"]["access"]["version"] == "published" and "PUBLISHED" in (await s.read(asked, ["S1"], 0, 5000))["text"]
+
+
+@pytest.mark.parametrize("asked", [PUB, ARX])
+async def test_preprint_never_replaces_a_published_paper_silently(make_service, no_dns, asked):
+    s = make_service(versions_handler(published_up=False))
+    for call in (s.download(asked), s.outline(asked, False)):
+        with pytest.raises(PublishedVersionUnavailable) as e:
+            await call
+        assert "arxiv.org" in e.value.message and PUB in e.value.action and "allow_preprint" in e.value.action
+    assert not (s.settings.data_dir / "pdfs").exists()
+    r = await s.download(asked, allow_preprint=True)
+    assert r["version"] == "preprint" and "preprint" in r["path"] and "instead of the published article" in " ".join(r["notes"])
+    await s.outline(asked, False, allow_preprint=True)
+    assert (await s.read(asked, ["S1"], 0, 5000))["version"] == "preprint"  # reading what the user accepted works
+    with pytest.raises(PublishedVersionUnavailable):
+        await s.outline(asked, False)  # but consent is not remembered for a new request
+    s.pool.client._transport = httpx.MockTransport(versions_handler())
+    assert (await s.outline(asked, False))["provenance"]["access"]["version"] == "published"
+
+
+async def test_accepted_manuscript_is_used_only_without_the_published_version(make_service, no_dns):
+    assert (await make_service(versions_handler(manuscript=True)).download(PUB))["version"] == "published"
+    r = await make_service(versions_handler(published_up=False, manuscript=True)).download(PUB)
+    assert r["version"] == "accepted" and "Accepted manuscript" in r["notes"][0]
+
+
+async def test_unpublished_preprint_is_delivered_and_labelled(make_service, no_dns):
+    r = await make_service(versions_handler(in_crossref=False)).download(ARX)
+    assert r["id"] == f"arxiv:{ARX}" and r["version"] == "preprint" and "No published version was found" in r["notes"][0]
 
 
 async def test_refused_scopus_leaves_default_searches(make_service):

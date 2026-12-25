@@ -74,9 +74,15 @@ class Frontiers(IndexedPublisher):
         page = await self.http.request("HEAD", f"https://www.frontiersin.org/articles/{paper.ids['doi']}/full")
         r = await self.http.request("GET", re.sub(r"/full$", "/xml", page.url), headers={"Accept": "application/xml"})
         doc = parse_jats(r.content, paper_key=paper.key, provider=self.name, source_url=r.url, doi=paper.ids["doi"],
-                         access=Access(full_text=True, via=self.name))
+                         access=Access(full_text=True, via=self.name, version="published"))
         _open_from_license(doc)
         return doc
+
+    async def pdf(self, paper: Paper) -> tuple[bytes, str, Access]:
+        page = await self.http.request("HEAD", f"https://www.frontiersin.org/articles/{paper.ids['doi']}/full")
+        r = await self.http.request("GET", re.sub(r"/full$", "/pdf", page.url), ttl=0)
+        return r.content, r.url, Access(status="open_access", full_text=True, via=self.name, version="published",
+                                        evidence="publisher's PDF; Frontiers publishes open access")
 
 
 def _open_from_license(doc: Document) -> None:
@@ -143,7 +149,15 @@ class PLOS(Provider):
         doi = paper.ids["doi"]
         r = await self.http.request("GET", "https://journals.plos.org/plosone/article/file",
                                     params={"id": doi, "type": "manuscript"})
-        doc = parse_jats(r.content, paper_key=paper.key, provider=self.name, doi=doi, access=Access(full_text=True, via=self.name),
+        doc = parse_jats(r.content, paper_key=paper.key, provider=self.name, doi=doi,
+                         access=Access(full_text=True, via=self.name, version="published"),
                          source_url=f"https://journals.plos.org/plosone/article/file?id={doi}&type=manuscript")
         _open_from_license(doc)
         return doc
+
+    async def pdf(self, paper: Paper) -> tuple[bytes, str, Access]:
+        r = await self.http.request("GET", "https://journals.plos.org/plosone/article/file",
+                                    params={"id": paper.ids["doi"], "type": "printable"}, ttl=0)
+        return r.content, f"https://journals.plos.org/plosone/article/file?id={paper.ids['doi']}&type=printable", Access(
+            status="open_access", full_text=True, via=self.name, version="published",
+            evidence="publisher's PDF; PLOS publishes open access")

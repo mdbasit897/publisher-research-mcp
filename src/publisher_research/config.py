@@ -56,6 +56,7 @@ class Settings:
     elsevier_proxy: str | None = field(default=None, repr=False)  # e.g. an SSH tunnel to the campus network
     timeout: float = 30.0
     provider_deadline: float = 45.0
+    download_deadline: float = 150.0  # full text and PDFs, per source
     max_retries: int = 2
     max_concurrency: int = 4
     cache_days: float = 14.0
@@ -119,6 +120,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         ieee_api_key=secret("IEEE_API_KEY"), alphaxiv_api_key=secret("ALPHAXIV_API_KEY"), contact_email=email,
         elsevier_proxy=proxy,
         timeout=num("HTTP_TIMEOUT", 30), provider_deadline=num("PROVIDER_DEADLINE", 45),
+        download_deadline=num("DOWNLOAD_DEADLINE", 150),
         max_retries=int(num("HTTP_MAX_RETRIES", 2)), max_concurrency=max(1, int(num("MAX_CONCURRENCY", 4))),
         cache_days=num("CACHE_DAYS", 14), fulltext_cache_days=num("FULLTEXT_CACHE_DAYS", 90),
         max_download_mb=int(num("MAX_DOWNLOAD_MB", 60)), log_level=(get("LOG_LEVEL") or "INFO").upper(),

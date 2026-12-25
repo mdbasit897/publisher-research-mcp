@@ -193,6 +193,7 @@ class ScienceDirect(_Elsevier):
                                    action="Use get_full_text for the complete text, or download the PDF from ScienceDirect in a "
                                           "browser on the university network.")
         access = await self.check_access(paper) or Access()
+        access.version = "published"
         return r.content, r.url, access
 
     async def files(self, paper: Paper) -> list[dict]:

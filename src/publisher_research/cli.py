@@ -22,7 +22,7 @@ async def _run(a: argparse.Namespace):
         if a.cmd == "access":
             return await s.check_access(a.ids)
         if a.cmd == "outline":
-            return await s.outline(a.id, a.refresh)
+            return await s.outline(a.id, a.refresh, a.allow_preprint)
         if a.cmd == "read":
             return await s.read(a.id, a.sections, 0, 20000)
         return {"removed_entries": s.cache.purge(a.provider, a.expired)}
@@ -45,6 +45,7 @@ def main() -> None:
     p = sub.add_parser("outline", help="retrieve full text and show its outline")
     p.add_argument("id")
     p.add_argument("--refresh", action="store_true")
+    p.add_argument("--allow-preprint", action="store_true", help="accept a preprint if the published version is unavailable")
     p = sub.add_parser("read")
     p.add_argument("id")
     p.add_argument("sections", nargs="+")

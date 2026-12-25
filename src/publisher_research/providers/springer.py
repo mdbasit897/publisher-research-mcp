@@ -121,6 +121,6 @@ class Springer(Provider):
             raise AccessRestricted("not in Springer Nature's open-access collection", provider=self.name,
                                    action="Subscription articles can be read on link.springer.com through your library.")
         doc = parse_jats(r.content, paper_key=paper.key, provider=self.name, source_url=r.url, doi=doi,
-                         access=Access(status="open_access", full_text=True, via=self.name,
+                         access=Access(status="open_access", full_text=True, via=self.name, version="published",
                                        evidence="Springer Nature Open Access API"))
         return doc

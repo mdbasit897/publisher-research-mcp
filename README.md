@@ -12,6 +12,7 @@ Europe PMC. The open sources work without any key.
 
 - **One search, many publishers.** Results are deduplicated and ranked together. Each source reports its own errors.
 - **Full text with structure.** Sections, tables, equations and references come from publisher XML where it exists, not from PDF.
+- **Published version first.** A preprint is never used in place of a published paper unless you allow it, even if you ask by arXiv id.
 - **Clear access status.** Each article is marked open, subscribed, free to read or restricted, with the evidence.
 - **Small answers.** The assistant gets an outline first, then reads only the sections it needs. In a test on 12 papers an outline
   averaged about 780 tokens and the full text about 15,600.
@@ -189,6 +190,17 @@ find_in_paper("10.1371/journal.pone.0000308", ["69%"])
 | `free_to_read` | Readable without a subscription, no open licence found |
 | `restricted` | The record exists, but you cannot get the full text here |
 
+### Which version you get
+
+For every PDF or full text, `version` says what was delivered:
+
+1. `published`: the publisher's final version. Always tried first, from every available source.
+2. `accepted`: the author's peer-reviewed manuscript, used only if the published version cannot be retrieved.
+3. `preprint`: used for a published paper only with `allow_preprint=true`. Otherwise the answer explains what failed and links both.
+
+If you give an arXiv id, the server looks for the published paper by DOI and by title and author. Papers from conferences without
+DOIs, such as ICLR, are delivered from arXiv and labelled. Matching by title can miss a paper whose title changed on publication.
+
 ### Command line
 
 The same installation has a small command for checks and maintenance:
@@ -209,6 +221,7 @@ These are optional and go in `.env`.
 | `ELSEVIER_PROXY` | none | SOCKS or HTTP proxy used only for Elsevier |
 | `HTTP_TIMEOUT` | 30 | Seconds to wait for a response |
 | `PROVIDER_DEADLINE` | 45 | Longest time one provider may take in a request |
+| `DOWNLOAD_DEADLINE` | 150 | The same for full text and PDFs. Raise it on slow connections |
 | `MAX_CONCURRENCY` | 4 | Parallel requests per provider |
 | `CACHE_DAYS` | 14 | How long searches and metadata are kept |
 | `FULLTEXT_CACHE_DAYS` | 90 | How long full text is kept |
@@ -243,6 +256,7 @@ These are optional and go in `.env`.
 | A key is reported as missing | Save `.env`, compare the variable name with `.env.example`, restart the assistant |
 | "this network is not entitled to this resource" | You are off campus or the tunnel is down. If only some articles fail, your library does not subscribe to them |
 | "cannot connect through the proxy" | Start the SSH tunnel |
+| `published_version_unavailable` | Open the DOI link in your browser, retry later, or allow the preprint |
 | `provider_unavailable` | The provider is down or slow. Other providers keep working |
 | `rate_limited` | Wait, or use another provider |
 
